@@ -63,7 +63,7 @@ interface StreamResolver {
     /** The [StreamSources] constant this resolver handles, or null for any/legacy. */
     val sourceId: String?
 
-    suspend fun resolveStreamUrl(song: Song): String?
+    suspend fun resolveStreamUrl(song: Song, highPriority: Boolean = false): String?
 }
 
 class YouTubeStreamResolver(
@@ -71,8 +71,8 @@ class YouTubeStreamResolver(
 ) : StreamResolver {
     override val sourceId: String? = StreamSources.YOUTUBE
 
-    override suspend fun resolveStreamUrl(song: Song): String? =
-        repository.resolveStreamUrl(song)
+    override suspend fun resolveStreamUrl(song: Song, highPriority: Boolean): String? =
+        repository.resolveStreamUrl(song, highPriority = highPriority)
 }
 
 /**
@@ -86,11 +86,11 @@ class TidalStreamResolver(
 ) : StreamResolver {
     override val sourceId: String? = StreamSources.TIDAL
 
-    override suspend fun resolveStreamUrl(song: Song): String? {
+    override suspend fun resolveStreamUrl(song: Song, highPriority: Boolean): String? {
         val query = "${song.artist} - ${song.title}"
         val matches = youtubeSearch(query)
         val bestMatch = matches.firstOrNull() ?: return null
-        return youtubeFallback.resolveStreamUrl(bestMatch)
+        return youtubeFallback.resolveStreamUrl(bestMatch, highPriority)
     }
 }
 
@@ -105,8 +105,8 @@ class StreamResolvers(adapters: List<StreamResolver>) {
     fun resolverFor(song: Song): StreamResolver? =
         song.source?.let { bySource[it] } ?: default
 
-    suspend fun resolve(song: Song): String? = withContext(Dispatchers.IO) {
-        resolverFor(song)?.resolveStreamUrl(song)
+    suspend fun resolve(song: Song, highPriority: Boolean = false): String? = withContext(Dispatchers.IO) {
+        resolverFor(song)?.resolveStreamUrl(song, highPriority)
     }
 
     /**
@@ -121,8 +121,10 @@ class StreamResolvers(adapters: List<StreamResolver>) {
         limit: Int,
         staggerMs: Long,
         attempted: MutableSet<Long>,
-        onResolved: suspend (Song) -> Unit
+        onResolved: suspend (Song) -> Unit,
+        onFailed: (List<Song>) -> Unit = {}
     ) = coroutineScope {
+        val failedSongs = java.util.Collections.synchronizedList(mutableListOf<Song>())
         for (song in songs.take(limit)) {
             if (!StreamSources.needsResolution(song)) continue
             if (!attempted.add(song.id)) continue
@@ -134,10 +136,14 @@ class StreamResolvers(adapters: List<StreamResolver>) {
                     val url = resolve(song)
                     if (url != null && !StreamSources.needsResolution(song.copy(uri = Uri.parse(url)))) {
                         onResolved(song.copy(uri = Uri.parse(url)))
+                    } else {
+                        failedSongs.add(song)
                     }
                 } catch (_: Exception) {
+                    failedSongs.add(song)
                 }
             }
         }
+        if (failedSongs.isNotEmpty()) onFailed(failedSongs.toList())
     }
 }

@@ -577,6 +577,7 @@ class PlayerGateway(
     // == Playback control ==
 
     fun playSong(song: Song) {
+        errorRetryInProgress = false
         mlog("playSong: ${song.title} id=${song.id} preemptingJob=${playbackJob?.isActive}")
         playbackJob?.cancel()
         val gen = ++playbackGeneration
@@ -615,6 +616,7 @@ class PlayerGateway(
                 currentIndex = finalIndex
             }
 
+            continuousFailures = 0
             startWithCrossfade(resolvedSong, _queue.value, if (finalIndex != -1) finalIndex else 0, gen)
 
             onSongPlayed(song)
@@ -654,36 +656,46 @@ class PlayerGateway(
     private suspend fun resolveIfNeeded(song: Song): Song? {
         if (!needsPlaybackResolution(song)) return song
         _isBuffering.value = true
-        return try {
-            // Video-catalogue songs play the merged video+audio source directly —
-            // no runtime mode toggle, no replaceMediaItem mid-playback (the whole
-            // swap seam was the source of mid-track cascades).
-            if (song.isVideo && song.source == StreamSources.YOUTUBE && !song.remoteId.isNullOrBlank()) {
-                val videoStream = withContext(Dispatchers.IO) { ytMusicRepository.resolveVideoStream(song) }
-                _isBuffering.value = false
-                when {
-                    videoStream == null -> {
-                        mlog("resolveIfNeeded(${song.title}): no video stream -> audio fallback")
-                        onVideoModeUnsupported()
-                        fallbackAudio(song)
+        var resolved: Song? = null
+        var attempt = 0
+        while (attempt < 2 && resolved == null) {
+            attempt++
+            resolved = try {
+                // Video-catalogue songs play the merged video+audio source directly —
+                // no runtime mode toggle, no replaceMediaItem mid-playback (the whole
+                // swap seam was the source of mid-track cascades).
+                if (song.isVideo && song.source == StreamSources.YOUTUBE && !song.remoteId.isNullOrBlank()) {
+                    val videoStream = withContext(Dispatchers.IO) { ytMusicRepository.resolveVideoStream(song) }
+                    _isBuffering.value = false
+                    when {
+                        videoStream == null -> {
+                            mlog("resolveIfNeeded(${song.title}): no video stream -> audio fallback")
+                            onVideoModeUnsupported()
+                            fallbackAudio(song)
+                        }
+                        else -> song.copy(uri = VideoStreamUri.build(videoStream))
                     }
-                    else -> song.copy(uri = VideoStreamUri.build(videoStream))
+                } else {
+                    val streamUrl = streamResolvers.resolve(song, highPriority = true)
+                    _isBuffering.value = false
+                    if (streamUrl != null && !isPlaceholderUri(streamUrl)) song.copy(uri = Uri.parse(streamUrl)) else null
                 }
-            } else {
-                val streamUrl = streamResolvers.resolve(song)
+            } catch (e: Exception) {
                 _isBuffering.value = false
-                if (streamUrl != null && !isPlaceholderUri(streamUrl)) song.copy(uri = Uri.parse(streamUrl)) else null
+                null
             }
-        } catch (e: Exception) {
-            _isBuffering.value = false
-            null
+            if (resolved == null && attempt < 2) {
+                mlog("resolveIfNeeded(${song.title}): attempt $attempt failed, retrying")
+                delay(300)
+            }
         }
+        return resolved
     }
 
     /** Audio-only resolution for a video song whose video stream is unavailable. */
     private suspend fun fallbackAudio(song: Song): Song? {
         return try {
-            val url = streamResolvers.resolve(song)
+            val url = streamResolvers.resolve(song, highPriority = true)
             if (url != null && !isPlaceholderUri(url)) song.copy(uri = Uri.parse(url)) else null
         } catch (e: Exception) {
             null
@@ -701,16 +713,34 @@ class PlayerGateway(
         StreamSources.needsResolution(song) || song.uri.scheme == VideoStreamUri.SCHEME ||
             (song.isStream && song.remoteId != null && StreamSources.isSignedUrlExpired(song.uri.toString()))
 
-    /** Shared retry policy after resolution failure: skip, unless we failed repeatedly. */
+    /** Retry policy after resolution failure: refresh stream URL a few times before stopping. */
     private fun handleResolveFailure() {
-        continuousFailures++
-        if (continuousFailures < 3) {
-            mlog("resolveFailure #$continuousFailures -> playNext (skip)")
-            playNext()
-        } else {
-            continuousFailures = 0
+        scope.launch {
+            val song = _currentSong.value
+            val streamSong = song?.takeIf { it.isStream } ?: return@launch
+            var attempt = 0
+            while (attempt < 3) {
+                attempt++
+                val videoId = streamSong.remoteId
+                if (!videoId.isNullOrBlank()) ytMusicRepository.clearStreamCache(videoId)
+                val refreshedUrl = try {
+                    ytMusicRepository.resolveStreamUrl(streamSong, highPriority = true)
+                } catch (e: Exception) {
+                    Timber.w(e, "PlayerGateway resolve-failure stream refresh failed")
+                    null
+                }
+                if (refreshedUrl != null) {
+                    val freshSong = streamSong.copy(uri = android.net.Uri.parse(refreshedUrl))
+                    ytMusicRepository.clearStreamCache(streamSong.remoteId)
+                    currentIndex = _queue.value.indexOfFirst { it.id == freshSong.id }.coerceAtLeast(0)
+                    _currentSong.value = freshSong
+                    playSong(freshSong)
+                    return@launch
+                }
+                if (attempt < 3) delay(1000)
+            }
             _isPlaying.value = false
-            mlog("resolveFailure x3 -> stopped, no skip")
+            mlog("resolveFailure -> stopped after stream refresh retries")
         }
     }
 
@@ -739,9 +769,9 @@ class PlayerGateway(
         scope.launch {
             try {
                 val url = try {
-                    // Always resolve the AUDIO-only URL for the fallback — never
+                    // Always resolve the AUDIO-only URL for the fallback - never
                     // the merged `ianvideo://` URI, which would just fail again.
-                    streamResolvers.resolve(song)
+                    streamResolvers.resolve(song, highPriority = true)
                 } catch (e: Exception) {
                     Timber.w(e, "tryRevertVideoToAudio resolve failed")
                     null
@@ -907,6 +937,7 @@ class PlayerGateway(
     // Set explicitly on every swap instead of relying only on the MediaController
     // item's URI (which is not guaranteed to expose localConfiguration).
     private var videoSourceActive = false
+    private var errorRetryInProgress = false
 
     /** True while the player's current item is the merged video+audio source. */
     private fun isVideoSourceActive(): Boolean =
@@ -929,7 +960,7 @@ class PlayerGateway(
             var formats = ytMusicRepository.getAudioFormats(remoteId)
             if (formats.isEmpty()) {
                 val resolvedUrl = if (needsPlaybackResolution(song)) {
-                    streamResolvers.resolve(song)
+                    streamResolvers.resolve(song, highPriority = true)
                 } else song.uri.toString()
                 formats = ytMusicRepository.getAudioFormats(remoteId)
                 if (formats.isEmpty()) {

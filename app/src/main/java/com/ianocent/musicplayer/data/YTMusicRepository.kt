@@ -1240,6 +1240,12 @@ class YTMusicRepository(context: Context) {
         )
     }
 
+    /** Clears a cached stream URL (or the whole cache) so the next resolve refetches. */
+    fun clearStreamCache(videoId: String? = null) {
+        if (videoId.isNullOrBlank()) streamUrlCache.clear()
+        else streamUrlCache.remove(videoId)
+    }
+
     suspend fun resolveStreamUrl(
         song: Song,
         highPriority: Boolean = false,
@@ -1285,7 +1291,14 @@ class YTMusicRepository(context: Context) {
             }
 
             // Coba InnerTube dengan multiple clients (WEB_REMIX, TV_EMBEDDED, ANDROID_MUSIC, dll)
-            audioUrl = fetchViaInnerTube(videoId)
+            var innerAttempt = 0
+            while (innerAttempt < 2 && audioUrl == null) {
+                innerAttempt++
+                audioUrl = fetchViaInnerTube(videoId)
+                if (audioUrl == null && innerAttempt < 2) {
+                    kotlinx.coroutines.delay(300)
+                }
+            }
 
             if (audioUrl != null) {
                 streamUrlCache[videoId] = audioUrl
@@ -1322,10 +1335,10 @@ class YTMusicRepository(context: Context) {
     }
 
     private suspend fun resolveViaSearchFallback(song: Song, highPriority: Boolean): String? {
-        val query = listOf(song.artist, song.title)
+        val query = listOf(song.title, song.artist)
             .map { it.trim() }
             .filter { it.isNotBlank() }
-            .joinToString(" - ")
+            .joinToString(" ")
         if (query.isBlank()) return null
 
         Timber.d("YTMusicRepo Trying search fallback for: ${song.title} ($query)")

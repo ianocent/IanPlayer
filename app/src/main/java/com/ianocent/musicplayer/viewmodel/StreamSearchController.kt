@@ -26,7 +26,7 @@ class StreamSearchController(
     private val ytMusicRepository: YTMusicRepository,
     private val tidalRepository: TidalRepository,
     private val onSongsSeen: (List<Song>) -> Unit,
-    private val onResultsSettled: () -> Unit,
+    private val onSearchSettled: (String) -> Unit = {},
 ) {
 
     private val _allResults = MutableStateFlow<List<Song>>(emptyList())
@@ -78,7 +78,7 @@ class StreamSearchController(
                     _parsingFailed.value = true
                 } else {
                     if (ytResult is StreamSearchResult.Success) onSongsSeen(ytResult.songs)
-                    onResultsSettled()
+                    onSearchSettled(rawQuery)
                 }
             } catch (_: CancellationException) {
                 return@launch
@@ -104,6 +104,12 @@ class StreamSearchController(
         _visibleResults.value = _visibleResults.value.map {
             if (it.id == resolved.id) resolved else it
         }
+    }
+
+    /** Removes songs that failed to resolve so unplayable items don't linger in results. */
+    fun removeSongsByIds(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        _visibleResults.value = _visibleResults.value.filter { it.id !in ids }
     }
 
     private fun clear() {

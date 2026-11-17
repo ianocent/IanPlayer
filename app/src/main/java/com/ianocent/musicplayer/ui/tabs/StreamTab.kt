@@ -114,6 +114,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -160,9 +161,13 @@ fun StreamTabContent(
     streamSongs: List<Song>,
     isSearchingRemote: Boolean,
     streamParsingFailed: Boolean,
-    adaptiveColor: Color
+    adaptiveColor: Color,
+    searchHistory: List<String> = emptyList(),
+    onSearchHistoryClick: (String) -> Unit = {}
 ) {
                         val recentStreamSongs by viewModel.recentStreamSongs.collectAsState()
+
+                        val isBuffering by viewModel.isBuffering.collectAsState()
 
                         var streamFilterArtist by remember { mutableStateOf<String?>(null) }
                         var streamFilterAlbum by remember { mutableStateOf<String?>(null) }
@@ -442,7 +447,42 @@ fun StreamTabContent(
 
                                         Spacer(Modifier.height(12.dp))
 
-                                        if (searchQuery.isBlank() && recentStreamSongs.isNotEmpty()) {
+                                        if (searchQuery.isBlank() && searchHistory.isNotEmpty()) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 16.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    "Recent searches",
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = adaptiveColor,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                IconButton(onClick = { viewModel.clearStreamSearchHistory() }) {
+                                                    Icon(Icons.Rounded.Close, contentDescription = "Clear recent searches", tint = Color.Gray)
+                                                }
+                                            }
+                                            Spacer(Modifier.height(4.dp))
+                                            searchHistory.take(3).forEach { term ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable { onSearchHistoryClick(term) }
+                                                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Icon(nounIcon(R.drawable.noun_search), contentDescription = null, tint = Color.Gray, modifier = Modifier.size(18.dp))
+                                                    Spacer(Modifier.width(12.dp))
+                                                    Text(term, color = MaterialTheme.colorScheme.onBackground, style = MaterialTheme.typography.bodyMedium)
+                                                }
+                                            }
+                                            Spacer(Modifier.height(12.dp))
+                                        }
+
+                                        if (searchQuery.isBlank()) {
                                             Text(
                                                 "Recently played",
                                                 modifier = Modifier.padding(horizontal = 16.dp),
@@ -451,27 +491,37 @@ fun StreamTabContent(
                                                 color = adaptiveColor
                                             )
                                             Spacer(Modifier.height(4.dp))
-                                            Text(
-                                                "Stream songs you opened recently.",
-                                                modifier = Modifier.padding(horizontal = 16.dp),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = Color.Gray
-                                            )
-                                            Spacer(Modifier.height(8.dp))
-                                            androidx.compose.foundation.lazy.LazyRow(
-                                                contentPadding = PaddingValues(horizontal = 12.dp),
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                            ) {
-                                                items(recentStreamSongs, key = { it.id }) { song ->
-                                                    RecentStreamCard(
-                                                        song = song,
-                                                        viewModel = viewModel,
-                                                        adaptiveColor = adaptiveColor,
-                                                        modifier = Modifier.width(132.dp)
-                                                    )
+                                            if (recentStreamSongs.isNotEmpty()) {
+                                                Text(
+                                                    "Stream songs you opened recently.",
+                                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color.Gray
+                                                )
+                                                Spacer(Modifier.height(8.dp))
+                                                androidx.compose.foundation.lazy.LazyRow(
+                                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                ) {
+                                                    items(recentStreamSongs, key = { it.id }) { song ->
+                                                        RecentStreamCard(
+                                                            song = song,
+                                                            viewModel = viewModel,
+                                                            adaptiveColor = adaptiveColor,
+                                                            modifier = Modifier.width(132.dp)
+                                                        )
+                                                    }
                                                 }
+                                                Spacer(Modifier.height(20.dp))
+                                            } else {
+                                                Text(
+                                                    "Play a stream song to see it here.",
+                                                    modifier = Modifier.padding(horizontal = 16.dp),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color.Gray
+                                                )
+                                                Spacer(Modifier.height(20.dp))
                                             }
-                                            Spacer(Modifier.height(20.dp))
                                         }
 
                                         // Mood Section - NEW

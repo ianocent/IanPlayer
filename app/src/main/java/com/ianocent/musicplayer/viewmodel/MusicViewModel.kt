@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.media3.common.Player
 import com.ianocent.musicplayer.data.AlbumArtLoader
 import com.ianocent.musicplayer.data.AppDatabase
+import com.ianocent.musicplayer.data.AlbumArtCacheStore
 import com.ianocent.musicplayer.data.ArtLoader
 import com.ianocent.musicplayer.data.AudioFormat
 import com.ianocent.musicplayer.data.LyricLine
@@ -20,7 +21,9 @@ import com.ianocent.musicplayer.data.LyricSource
 import com.ianocent.musicplayer.data.MonthlyRecap
 import com.ianocent.musicplayer.data.MusicRepository
 import com.ianocent.musicplayer.data.Song
-import com.ianocent.musicplayer.data.SongStore
+import com.ianocent.musicplayer.data.DeviceRecentPlayedStore
+import com.ianocent.musicplayer.data.DeviceTasteProfileStore
+import com.ianocent.musicplayer.data.TasteProfile
 import com.ianocent.musicplayer.player.IanVoiceAssistantService
 import com.ianocent.musicplayer.player.PlaybackService
 import com.ianocent.musicplayer.player.PlayerGateway
@@ -43,6 +46,7 @@ import com.ianocent.musicplayer.data.SettingsStore
 import com.ianocent.musicplayer.data.UpdateInfo
 import com.ianocent.musicplayer.data.YTMusicRepository
 import com.ianocent.musicplayer.data.SongDownloader
+import com.ianocent.musicplayer.data.SongStore
 import com.ianocent.musicplayer.data.StreamSearchResult
 import com.ianocent.musicplayer.data.StreamResolvers
 import com.ianocent.musicplayer.data.StreamSources
@@ -77,6 +81,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences(SongStore.PREFS_NAME, 0)
     private val songStore = SongStore(prefs, viewModelScope)
     private val settingsStore = SettingsStore(prefs)
+    private val recentPlayedStore = DeviceRecentPlayedStore(appContext, prefs, viewModelScope)
+    private val tasteProfileStore = DeviceTasteProfileStore(appContext, prefs, viewModelScope)
+    private val albumArtCache = AlbumArtCacheStore(viewModelScope)
 
     private val ytMusicRepository = YTMusicRepository(application.applicationContext)
     private val tidalRepository = TidalRepository()
@@ -93,8 +100,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         scope = viewModelScope,
         ytMusicRepository = ytMusicRepository,
         tidalRepository = tidalRepository,
-        onSongsSeen = { songStore.addToStreamSongsCache(it) },
-        onResultsSettled = { preResolveSearchResults() }
+        onSongsSeen = { songs ->
+            songStore.addToStreamSongsCache(songs)
+            songs.forEach { albumArtCache.cacheSong(it) }
+        },
+        onSearchSettled = { query ->
+            recordStreamSearch(query)
+            preResolveSearchResults()
+        }
     )
 
     private val _deleteIntentSender = MutableSharedFlow<IntentSender>(extraBufferCapacity = 1)
@@ -270,34 +283,92 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _isTrendingLoading.value = true
         viewModelScope.launch {
             try {
-                // Mix trending songs with contextual personalized songs
-                val contextualQuery = getContextualQuery()
+                // Show the last good personalized feed immediately so the UI never
+                // looks empty while the (possibly slow) network refresh runs.
+                val cachedPersonalized = loadListFromPrefs("cached_personalized")
+                if (cachedPersonalized.isNotEmpty() && _trendingSongs.value.isEmpty()) {
+                    _trendingSongs.value = cachedPersonalized
+                }
+
                 val countryCode = "US"
 
-                val result = ytMusicRepository.fetchHomeSongs({ newSongs ->
-                    addToStreamSongsCache(newSongs)
-                    val merged = mergeById(_trendingSongs.value, newSongs)
-                    _trendingSongs.value = merged
-                }, countryCode = countryCode)
+                // Build a device-specific query set from this device's taste profile.
+                // Falls back to the global chart queries when no taste data exists yet.
+                val personalizedQueries = buildPersonalizedQueries()
+                val queries = if (personalizedQueries.isNotEmpty()) personalizedQueries else listOf(
+                    "Billboard Hot 100",
+                    "UK Official Singles Chart Top 40",
+                    "US Top 40 Songs",
+                    "Global Top 50"
+                )
 
-                // Add contextual personalization songs (time-based)
+                for (query in queries) {
+                    var attempt = 0
+                    var result: StreamSearchResult = StreamSearchResult.Empty
+                    while (attempt < 3 && result !is StreamSearchResult.Success) {
+                        attempt++
+                        result = try {
+                            ytMusicRepository.searchSongs(query, { newSongs ->
+                                addToStreamSongsCache(newSongs)
+                                newSongs.forEach { albumArtCache.cacheSong(it) }
+                                val merged = mergeById(_trendingSongs.value, newSongs)
+                                _trendingSongs.value = merged
+                            }, gl = countryCode)
+                        } catch (e: Exception) {
+                            Timber.w(e, "MusicViewModel fetchTrending: query=\"$query\" attempt=$attempt failed")
+                            StreamSearchResult.ParsingFailed
+                        }
+                        if (result !is StreamSearchResult.Success) {
+                            delay(400L * attempt)
+                        }
+                    }
+                }
+
+                // Contextual time-of-day personalization (always mixed in).
+                val contextualQuery = getContextualQuery()
                 ytMusicRepository.searchSongs(contextualQuery, { contextualSongs ->
                     addToStreamSongsCache(contextualSongs)
+                    contextualSongs.forEach { albumArtCache.cacheSong(it) }
                     val merged = mergeById(_trendingSongs.value, contextualSongs)
                     _trendingSongs.value = merged
                 }, gl = countryCode)
 
-                if (result is StreamSearchResult.Success) {
-                    addToStreamSongsCache(result.songs)
+                // Last-resort fallback: global charts when personalization yielded nothing.
+                if (_trendingSongs.value.isEmpty()) {
+                    ytMusicRepository.fetchHomeSongs({ newSongs ->
+                        addToStreamSongsCache(newSongs)
+                        newSongs.forEach { albumArtCache.cacheSong(it) }
+                        val merged = mergeById(_trendingSongs.value, newSongs)
+                        _trendingSongs.value = merged
+                    }, countryCode = countryCode)
+                }
+
+                if (_trendingSongs.value.isNotEmpty()) {
+                    saveListToPrefs("cached_personalized", _trendingSongs.value)
                     saveListToPrefs("cached_trending", _trendingSongs.value)
                 }
             } catch (e: Exception) {
                 Timber.e(e, "MusicViewModel fetchTrending failed")
+                // Keep whatever (cached) list we already have instead of blanking.
             } finally {
                 _isTrendingLoading.value = false
             }
             preResolveTrending()
         }
+    }
+
+    /** Builds device-specific search queries from the taste profile. */
+    private fun buildPersonalizedQueries(): List<String> {
+        val queries = mutableListOf<String>()
+        // Genres first (strongest signal), then top artists.
+        for (genre in tasteProfileStore.topGenres(2)) {
+            val cat = (genres + moods).find { it.name.equals(genre, ignoreCase = true) }
+            queries.add(cat?.query ?: "$genre music songs hits")
+        }
+        for (artist in tasteProfileStore.topArtists(2)) {
+            queries.add("$artist top songs")
+        }
+        return queries.distinct().take(4)
     }
 
     fun refreshTrending() {
@@ -317,13 +388,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 songs = trending,
                 limit = 20,
                 staggerMs = 200,
-                attempted = preResolvedIds
-            ) { resolved ->
-                _trendingSongs.value = _trendingSongs.value.map {
-                    if (it.id == resolved.id) resolved else it
+                attempted = preResolvedIds,
+                onResolved = { resolved ->
+                    _trendingSongs.value = _trendingSongs.value.map {
+                        if (it.id == resolved.id) resolved else it
+                    }
+                    streamSearch.replaceVisibleSong(resolved)
+                },
+                onFailed = { failedSongs ->
+                    streamSearch.removeSongsByIds(failedSongs.map { it.id }.toSet())
                 }
-                streamSearch.replaceVisibleSong(resolved)
-            }
+            )
         }
     }
 
@@ -337,10 +412,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 songs = searchResults,
                 limit = 40,
                 staggerMs = 300,
-                attempted = preResolvedIds
-            ) { resolved ->
-                streamSearch.replaceVisibleSong(resolved)
-            }
+                attempted = preResolvedIds,
+                onResolved = { resolved ->
+                    streamSearch.replaceVisibleSong(resolved)
+                },
+                onFailed = { failedSongs ->
+                    streamSearch.removeSongsByIds(failedSongs.map { it.id }.toSet())
+                }
+            )
         }
     }
 
@@ -350,18 +429,47 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     val isSearchingRemote: StateFlow<Boolean> get() = streamSearch.isSearching
     val streamParsingFailed: StateFlow<Boolean> get() = streamSearch.parsingFailed
 
-    private val _recentStreamSongs = MutableStateFlow<List<Song>>(emptyList())
-    val recentStreamSongs: StateFlow<List<Song>> = _recentStreamSongs
+    val recentStreamSongs: StateFlow<List<Song>> = recentPlayedStore.recentSongs
+
+    // Search history (last 3 stream searches)
+    private val searchHistoryPrefsKey = "stream_search_history"
+    private val _streamSearchHistory = MutableStateFlow(loadStreamSearchHistory())
+    val streamSearchHistory: StateFlow<List<String>> = _streamSearchHistory
+
+    fun recordStreamSearch(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2) return
+        val updated = (listOf(trimmed) + _streamSearchHistory.value.filter { !it.equals(trimmed, ignoreCase = true) }).take(3)
+        _streamSearchHistory.value = updated
+        viewModelScope.launch(Dispatchers.IO) {
+            val arr = org.json.JSONArray()
+            updated.forEach { arr.put(it) }
+            prefs.edit().putString(searchHistoryPrefsKey, arr.toString()).apply()
+        }
+    }
+
+    fun clearStreamSearchHistory() {
+        _streamSearchHistory.value = emptyList()
+        viewModelScope.launch(Dispatchers.IO) {
+            prefs.edit().remove(searchHistoryPrefsKey).apply()
+        }
+    }
+
+    private fun loadStreamSearchHistory(): List<String> {
+        val raw = prefs.getString(searchHistoryPrefsKey, null) ?: return emptyList()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            val list = mutableListOf<String>()
+            for (i in 0 until arr.length()) list.add(arr.getString(i))
+            list.take(3)
+        } catch (_: Exception) { emptyList() }
+    }
+
+    /** Per-device taste profile (play counts by genre/artist/song) used to bias stream fetches. */
+    val tasteProfile: StateFlow<TasteProfile> = tasteProfileStore.profile
 
     private fun refreshRecentStreamSongs() {
-        val cache = songStore.streamSongsCache.value
-        val recentIds = songStore.loadPlayHistory()
-            .asReversed()
-            .map { it.first }
-            .distinct()
-            .filter { it in cache }
-            .take(12)
-        _recentStreamSongs.value = recentIds.mapNotNull { cache[it] }
+        // Recently played is now backed by DeviceRecentPlayedStore (Firebase, per device).
     }
 
     private val _sortMode = MutableStateFlow(0)
@@ -1390,7 +1498,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             getAllStreamSongs = { streamSearch.allResults.value },
             onSongPlayed = { song ->
                 if (song.isStream) addToStreamSongsCache(listOf(song))
-                if (song.isStream) refreshRecentStreamSongs()
+                if (song.isStream) recentPlayedStore.recordPlayed(song)
+                if (song.isStream) tasteProfileStore.recordPlay(song, _selectedGenre.value)
+                if (song.isStream) albumArtCache.cacheSong(song)
                 playbackGateway.markAsPlayed(song.id)
                 incrementPlayCount(song.id)
                 lastVisualSongId = song.id

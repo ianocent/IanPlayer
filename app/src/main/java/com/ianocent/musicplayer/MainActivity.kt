@@ -1586,7 +1586,7 @@ fun ListingScreen(
                                 }
                             }
 
-                            "stream" -> StreamTabContent(viewModel, searchQuery, streamSongs, isSearchingRemote, streamParsingFailed, adaptiveColor)
+                            "stream" -> StreamTabContent(viewModel, searchQuery, streamSongs, isSearchingRemote, streamParsingFailed, adaptiveColor, viewModel.streamSearchHistory.collectAsState().value, { searchQuery = it })
 
                             "playlists" -> { // PLAYLISTS
                                 Box(modifier = Modifier.fillMaxSize()) {

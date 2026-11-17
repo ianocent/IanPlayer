@@ -1,12 +1,12 @@
 <div align="center">
   <h1>🎵 Ian Player</h1>
-  <p><b>A modern native Android music player — local library, YouTube Music streaming, synced lyrics, wave record, and more.</b></p>
+  <p><b>A modern native Android music player — local library, YouTube Music streaming, synced lyrics, wave record, and more. Without account needed and No Ads</b></p>
 
   <img src="https://img.shields.io/badge/Platform-Android-3DDC84?style=flat-square&logo=android" alt="Android" />
   <img src="https://img.shields.io/badge/Kotlin-2.1+-7F52FF?style=flat-square&logo=kotlin" alt="Kotlin" />
   <img src="https://img.shields.io/badge/Compose-Material3-0081CB?style=flat-square" alt="Compose" />
   <img src="https://img.shields.io/badge/Min%20SDK-24-333?style=flat-square" alt="Min SDK" />
-  <img src="https://img.shields.io/badge/Version-6.2.3-8A2BE2?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-6.3.6-8A2BE2?style=flat-square" alt="Version" />
 </div>
 
 ---
@@ -15,8 +15,8 @@
 
 | Asset | Link                                                                                                          |
 | :--- |:--------------------------------------------------------------------------------------------------------------|
-| **APK (Latest)** | [IanPlayer-v.6.2.3.apk](https://github.com/ianocent/ianplayer/releases/download/v6.2.3/IanPlayer-v.6.2.3.apk) |
-| **Release Notes** | [v6.2.3](https://github.com/ianocent/IanPlayer/releases/tag/v6.2.3)                                           |
+| **APK (Latest)** | [IanPlayer-v.6.3.6.apk](https://github.com/ianocent/ianplayer/releases/download/v6.3.6/IanPlayer-v.6.3.6.apk) |
+| **Release Notes** | [v6.3.6](https://github.com/ianocent/IanPlayer/releases/tag/v6.3.6)                                           |
 
 ---
 
