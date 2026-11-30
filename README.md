@@ -15,8 +15,8 @@
 
 | Asset | Link                                                                                                          |
 | :--- |:--------------------------------------------------------------------------------------------------------------|
-| **APK (Latest)** | [IanPlayer-v.6.3.6.apk](https://github.com/ianocent/ianplayer/releases/download/v6.3.6/IanPlayer-v.6.3.6.apk) |
-| **Release Notes** | [v6.3.6](https://github.com/ianocent/IanPlayer/releases/tag/v6.3.6)                                           |
+| **APK (Latest)** | [IanPlayer-v.6.3.7.apk](https://github.com/ianocent/ianplayer/releases/download/v6.3.7/IanPlayer-v.6.3.7.apk) |
+| **Release Notes** | [v6.3.7](https://github.com/ianocent/IanPlayer/releases/tag/v6.3.7)                                           |
 
 ---
 
