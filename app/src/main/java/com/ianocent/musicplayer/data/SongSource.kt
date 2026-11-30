@@ -63,7 +63,11 @@ interface StreamResolver {
     /** The [StreamSources] constant this resolver handles, or null for any/legacy. */
     val sourceId: String?
 
-    suspend fun resolveStreamUrl(song: Song, highPriority: Boolean = false): String?
+    suspend fun resolveStreamUrl(
+        song: Song,
+        highPriority: Boolean = false,
+        tier: AudioQualityTier? = null
+    ): String?
 }
 
 class YouTubeStreamResolver(
@@ -71,8 +75,11 @@ class YouTubeStreamResolver(
 ) : StreamResolver {
     override val sourceId: String? = StreamSources.YOUTUBE
 
-    override suspend fun resolveStreamUrl(song: Song, highPriority: Boolean): String? =
-        repository.resolveStreamUrl(song, highPriority = highPriority)
+    override suspend fun resolveStreamUrl(
+        song: Song,
+        highPriority: Boolean,
+        tier: AudioQualityTier?
+    ): String? = repository.resolveStreamUrl(song, highPriority = highPriority, tier = tier)
 }
 
 /**
@@ -86,11 +93,15 @@ class TidalStreamResolver(
 ) : StreamResolver {
     override val sourceId: String? = StreamSources.TIDAL
 
-    override suspend fun resolveStreamUrl(song: Song, highPriority: Boolean): String? {
+    override suspend fun resolveStreamUrl(
+        song: Song,
+        highPriority: Boolean,
+        tier: AudioQualityTier?
+    ): String? {
         val query = "${song.artist} - ${song.title}"
         val matches = youtubeSearch(query)
         val bestMatch = matches.firstOrNull() ?: return null
-        return youtubeFallback.resolveStreamUrl(bestMatch, highPriority)
+        return youtubeFallback.resolveStreamUrl(bestMatch, highPriority, tier)
     }
 }
 
@@ -105,8 +116,12 @@ class StreamResolvers(adapters: List<StreamResolver>) {
     fun resolverFor(song: Song): StreamResolver? =
         song.source?.let { bySource[it] } ?: default
 
-    suspend fun resolve(song: Song, highPriority: Boolean = false): String? = withContext(Dispatchers.IO) {
-        resolverFor(song)?.resolveStreamUrl(song, highPriority)
+    suspend fun resolve(
+        song: Song,
+        highPriority: Boolean = false,
+        tier: AudioQualityTier? = null
+    ): String? = withContext(Dispatchers.IO) {
+        resolverFor(song)?.resolveStreamUrl(song, highPriority, tier)
     }
 
     /**
@@ -122,6 +137,7 @@ class StreamResolvers(adapters: List<StreamResolver>) {
         staggerMs: Long,
         attempted: MutableSet<Long>,
         onResolved: suspend (Song) -> Unit,
+        tier: AudioQualityTier? = null,
         onFailed: (List<Song>) -> Unit = {}
     ) = coroutineScope {
         val failedSongs = java.util.Collections.synchronizedList(mutableListOf<Song>())
@@ -133,7 +149,7 @@ class StreamResolvers(adapters: List<StreamResolver>) {
 
             launch {
                 try {
-                    val url = resolve(song)
+                    val url = resolve(song, tier = tier)
                     if (url != null && !StreamSources.needsResolution(song.copy(uri = Uri.parse(url)))) {
                         onResolved(song.copy(uri = Uri.parse(url)))
                     } else {

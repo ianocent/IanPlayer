@@ -614,35 +614,8 @@ class YTMusicRepository(context: Context) {
     }
 
     /** Best adaptive audio format: opus > mp4a, higher bitrate, quality-label boost. */
-    private fun pickBestAudioFormat(json: JSONObject): JSONObject? {
-        val formats = json.optJSONObject("streamingData")
-            ?.optJSONArray("adaptiveFormats")
-            ?: return null
-        return (0 until formats.length())
-            .mapNotNull { i ->
-                val fmt = formats.getJSONObject(i)
-                val mime = fmt.optString("mimeType", "")
-                if (!mime.startsWith("audio/")) return@mapNotNull null
-                val bitrate = fmt.optInt("bitrate", 0)
-                val audioQuality = fmt.optString("audioQuality", "AUDIO_QUALITY_LOW")
-                val isOpus = mime.contains("opus")
-                val qualityScore = when {
-                    isOpus && bitrate >= 250000 -> 4000 + bitrate
-                    isOpus -> 3000 + bitrate
-                    bitrate >= 250000 -> 2000 + bitrate
-                    else -> bitrate
-                }
-                // Boost for HIGH/MEDIUM quality labels
-                val qualityBoost = when (audioQuality) {
-                    "AUDIO_QUALITY_HIGH" -> 500
-                    "AUDIO_QUALITY_MEDIUM" -> 200
-                    else -> 0
-                }
-                fmt to (qualityScore + qualityBoost)
-            }
-            .maxByOrNull { it.second }
-            ?.first
-    }
+    private fun pickBestAudioFormat(json: JSONObject): JSONObject? =
+        AudioFormatSelector.pickBest(json)
 
     /**
      * Best progressive (muxed audio+video) format. Progressive streams carry
@@ -1240,50 +1213,61 @@ class YTMusicRepository(context: Context) {
         )
     }
 
-    /** Clears a cached stream URL (or the whole cache) so the next resolve refetches. */
+    /** Clears every cached tier for one video id (or the whole cache). */
     fun clearStreamCache(videoId: String? = null) {
-        if (videoId.isNullOrBlank()) streamUrlCache.clear()
-        else streamUrlCache.remove(videoId)
+        if (videoId.isNullOrBlank()) {
+            streamUrlCache.clear()
+            return
+        }
+        val prefix = "$videoId|"
+        synchronized(streamUrlCache) {
+            val keys = streamUrlCache.keys.filter { it == videoId || it.startsWith(prefix) }
+            keys.forEach { streamUrlCache.remove(it) }
+        }
     }
 
     suspend fun resolveStreamUrl(
         song: Song,
         highPriority: Boolean = false,
-        allowSearchFallback: Boolean = true
+        allowSearchFallback: Boolean = true,
+        tier: AudioQualityTier? = null
     ): String? = withContext(Dispatchers.IO) {
         val videoId = song.remoteId ?: return@withContext null
+        val effectiveTier = tier ?: PlaybackQuality.tierFor(videoId)
+        if (tier != null) PlaybackQuality.assign(videoId, tier)
+        val cacheKey = streamCacheKey(videoId, effectiveTier)
 
         if (!song.uri.toString().startsWith(StreamSources.PLACEHOLDER_PREFIX)) {
             val cachedUri = song.uri.toString()
             if (isUrlFresh(cachedUri)) return@withContext cachedUri
             // Stale signed URL on the Song (restored from persisted state): fall
             // through to the cache/network instead of replaying a dead URL.
-            streamUrlCache.remove(videoId)
+            streamUrlCache.remove(cacheKey)
         }
 
         // 1. In-memory cache dulu (tercepat, hidup selama proses app masih jalan)
-        streamUrlCache[videoId]?.let {
+        streamUrlCache[cacheKey]?.let {
             if (isUrlFresh(it)) {
-                Timber.d("YTMusicRepo Memory cache hit for: ${song.title}")
+                Timber.d("YTMusicRepo Memory cache hit for: ${song.title} $effectiveTier")
                 return@withContext it
             }
-            Timber.d("YTMusicRepo Memory cache EXPIRED for: ${song.title}")
-            streamUrlCache.remove(videoId)
+            Timber.d("YTMusicRepo Memory cache EXPIRED for: ${song.title} $effectiveTier")
+            streamUrlCache.remove(cacheKey)
         }
 
         // 2. Room DB (persist antar sesi/app-kill), cek masih valid apa udah expired
         try {
-            val cached = streamCacheDao.getById(videoId)
+            val cached = streamCacheDao.getById(videoId, effectiveTier.name)
             if (cached != null && cached.expiresAtMs > System.currentTimeMillis()) {
-                Timber.d("YTMusicRepo DB cache hit for: ${song.title}")
-                streamUrlCache[videoId] = cached.url
+                Timber.d("YTMusicRepo DB cache hit for: ${song.title} $effectiveTier")
+                streamUrlCache[cacheKey] = cached.url
                 return@withContext cached.url
             }
         } catch (e: Exception) {
             Timber.w("YTMusicRepo Cache read failed: ${e.message}")
         }
 
-        Timber.d("YTMusicRepo Resolving stream URL for: ${song.title}")
+        Timber.d("YTMusicRepo Resolving stream URL for: ${song.title} ($effectiveTier)")
         var audioUrl: String? = null
         try {
             if (!highPriority) {
@@ -1294,19 +1278,22 @@ class YTMusicRepository(context: Context) {
             var innerAttempt = 0
             while (innerAttempt < 2 && audioUrl == null) {
                 innerAttempt++
-                audioUrl = fetchViaInnerTube(videoId)
+                audioUrl = fetchViaInnerTube(videoId) { json ->
+                    AudioFormatSelector.pickForTier(json, effectiveTier)
+                }
                 if (audioUrl == null && innerAttempt < 2) {
                     kotlinx.coroutines.delay(300)
                 }
             }
 
             if (audioUrl != null) {
-                streamUrlCache[videoId] = audioUrl
+                streamUrlCache[cacheKey] = audioUrl
                 try {
                     val now = System.currentTimeMillis()
                     streamCacheDao.insert(
                         CachedStreamUrl(
                             videoId = videoId,
+                            tier = effectiveTier.name,
                             url = audioUrl,
                             resolvedAtMs = now,
                             expiresAtMs = computeExpiryMs(audioUrl, now)
@@ -1315,7 +1302,7 @@ class YTMusicRepository(context: Context) {
                 } catch (e: Exception) {
                     Timber.w("YTMusicRepo Cache write failed: ${e.message}")
                 }
-                Timber.d("YTMusicRepo Resolved stream: ${song.title} - ${song.artist}")
+                Timber.d("YTMusicRepo Resolved stream: ${song.title} - ${song.artist} ($effectiveTier)")
             } else {
                 Timber.e("YTMusicRepo ALL methods failed to resolve stream for: ${song.title} ($videoId)")
             }
@@ -1331,10 +1318,14 @@ class YTMusicRepository(context: Context) {
         // search returned them. Try a few alternate uploads with the same
         // title/artist before reporting failure to the player.
         if (!allowSearchFallback) return@withContext null
-        return@withContext resolveViaSearchFallback(song, highPriority)
+        return@withContext resolveViaSearchFallback(song, highPriority, effectiveTier)
     }
 
-    private suspend fun resolveViaSearchFallback(song: Song, highPriority: Boolean): String? {
+    private suspend fun resolveViaSearchFallback(
+        song: Song,
+        highPriority: Boolean,
+        tier: AudioQualityTier
+    ): String? {
         val query = listOf(song.title, song.artist)
             .map { it.trim() }
             .filter { it.isNotBlank() }
@@ -1359,11 +1350,12 @@ class YTMusicRepository(context: Context) {
             val url = resolveStreamUrl(
                 candidate.copy(source = StreamSources.YOUTUBE),
                 highPriority = true,
-                allowSearchFallback = false
+                allowSearchFallback = false,
+                tier = tier
             )
             if (!url.isNullOrBlank()) {
                 Timber.d("YTMusicRepo Fallback resolved ${song.title} via ${candidate.title} (${candidate.remoteId})")
-                streamUrlCache[song.remoteId ?: ""] = url
+                streamUrlCache[streamCacheKey(song.remoteId ?: "", tier)] = url
                 return url
             }
         }

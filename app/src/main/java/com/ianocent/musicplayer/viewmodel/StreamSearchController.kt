@@ -1,5 +1,8 @@
 package com.ianocent.musicplayer.viewmodel
 
+import com.ianocent.musicplayer.data.AudioQualityTier
+import com.ianocent.musicplayer.data.NetworkQualityProbe
+import com.ianocent.musicplayer.data.PlaybackQuality
 import com.ianocent.musicplayer.data.Song
 import com.ianocent.musicplayer.data.StreamSearchResult
 import com.ianocent.musicplayer.data.TidalRepository
@@ -25,8 +28,9 @@ class StreamSearchController(
     private val scope: kotlinx.coroutines.CoroutineScope,
     private val ytMusicRepository: YTMusicRepository,
     private val tidalRepository: TidalRepository,
+    private val networkQualityProbe: NetworkQualityProbe,
     private val onSongsSeen: (List<Song>) -> Unit,
-    private val onSearchSettled: (String) -> Unit = {},
+    private val onSearchSettled: (String, AudioQualityTier) -> Unit = { _, _ -> },
 ) {
 
     private val _allResults = MutableStateFlow<List<Song>>(emptyList())
@@ -60,6 +64,14 @@ class StreamSearchController(
         job = scope.launch {
             delay(DEBOUNCE_MS)
             try {
+                // Sinyal diukur sekali per search, paralel dengan request provider.
+                // Hasilnya dipakai untuk semua lagu dari list ini. sessionTier
+                // diperbarui begitu probe selesai supaya tap yang datang sebelum
+                // pre-resolve tetap memakai tier yang benar.
+                val tierDeferred = async {
+                    networkQualityProbe.measure().also { PlaybackQuality.setSessionTier(it) }
+                }
+
                 // Search both YT Music and Tidal
                 val tidalResult = async { tidalRepository.searchSongs(rawQuery) }
 
@@ -75,10 +87,16 @@ class StreamSearchController(
                 }
 
                 if (ytResult is StreamSearchResult.ParsingFailed && tidalSongs.isEmpty()) {
+                    tierDeferred.cancel()
                     _parsingFailed.value = true
                 } else {
                     if (ytResult is StreamSearchResult.Success) onSongsSeen(ytResult.songs)
-                    onSearchSettled(rawQuery)
+                    val tier = tierDeferred.await()
+                    PlaybackQuality.setSessionTier(tier)
+                    // Assign to every result, not only pre-resolved ones, so a
+                    // late tap still resolves at this list's tier.
+                    PlaybackQuality.assign(_allResults.value.mapNotNull { it.remoteId }, tier)
+                    onSearchSettled(rawQuery, tier)
                 }
             } catch (_: CancellationException) {
                 return@launch

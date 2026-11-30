@@ -1,6 +1,7 @@
 package com.ianocent.musicplayer.ui
 import androidx.compose.material.icons.rounded.Stop
 import com.ianocent.musicplayer.R
+import com.ianocent.musicplayer.data.RemoteErrorLogger
 import com.ianocent.musicplayer.ui.glass.nounIcon
 
 
@@ -15,13 +16,13 @@ import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
 import android.media.audiofx.Visualizer
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
-import android.os.Build
 import android.provider.MediaStore
 import timber.log.Timber
 import android.view.Surface
@@ -174,6 +175,16 @@ fun WaveRecordContent(song: Song?, syncedLyric: List<LyricLine>?, plainLyric: St
 
 // ---------- AV RECORDER (video frames + system audio) ----------
 
+private const val VP9_MIME = "video/x-vnd.on2.vp9"
+private const val VP8_MIME = "video/x-vnd.on2.vp8"
+private const val AVC_MIME = "video/avc"
+
+/** A video encoder the platform said it can run, plus its matching container. */
+private data class VideoEncoder(
+    val mime: String,
+    val container: String
+)
+
 private class AvRecorder(
     private val width: Int,
     private val height: Int,
@@ -213,22 +224,84 @@ private class AvRecorder(
         startNs = ns
     }
 
-    fun startVideo(): Boolean = try {
-        videoCodec = MediaCodec.createEncoderByType("video/x-vnd.on2.vp9").apply {
-            configure(MediaFormat.createVideoFormat("video/x-vnd.on2.vp9", width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.VP9Profile2)
-                }
-            }, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            inputSurface = createInputSurface()
-            start()
+    /**
+     * Encoder actually in use. Not every device can encode VP9 (and Profile 2 —
+     * 10-bit — is rejected outright by most MediaTek encoders), so the choice is
+     * capability-driven instead of assumed.
+     */
+    var activeEncoder: VideoEncoder? = null
+        private set
+
+    /** Human-readable reason the last [startVideo] failed; null on success. */
+    var lastError: String? = null
+        private set
+
+    /** First encoder/frame failure seen while recording, for the UI message. */
+    var lastFrameError: String? = null
+        private set
+
+    /** Container extension matching [activeEncoder]; "webm" until one is chosen. */
+    val outputExtension: String get() = activeEncoder?.container ?: "webm"
+
+    fun startVideo(): Boolean {
+        lastError = null
+        val paramSets = listOf(
+            bitRate to frameRate,
+            (bitRate / 2).coerceAtLeast(2_000_000) to 30
+        )
+        for ((br, fr) in paramSets) {
+            if (tryStartVideo(br, fr)) return true
         }
-        true
-    } catch (e: Exception) { Timber.e(e, "video codec start failed"); false }
+        if (lastError == null) lastError = "tidak ada encoder video yang bisa dipakai"
+        Timber.e("wave: no usable video encoder ($lastError)")
+        return false
+    }
+
+    private fun tryStartVideo(br: Int, fr: Int): Boolean {
+        for (candidate in candidateEncoders()) {
+            try {
+                val codec = MediaCodec.createEncoderByType(candidate.mime)
+                val format = MediaFormat.createVideoFormat(candidate.mime, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, br)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fr)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                }
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                inputSurface = codec.createInputSurface()
+                codec.start()
+                videoCodec = codec
+                activeEncoder = candidate
+                Timber.d("wave: encoder ${candidate.mime} ${width}x${height} @${br}bps/${fr}fps container=${candidate.container}")
+                return true
+            } catch (e: Exception) {
+                Timber.w(e, "wave: encoder ${candidate.mime} @${br}bps/${fr}fps unavailable")
+                lastError = "${candidate.mime}: ${e.message ?: e.javaClass.simpleName}"
+                try { inputSurface?.release() } catch (_: Exception) {}
+                inputSurface = null
+                try { videoCodec?.release() } catch (_: Exception) {}
+                videoCodec = null
+            }
+        }
+        return false
+    }
+
+    private fun candidateEncoders(): List<VideoEncoder> = buildList {
+        if (supportsSurfaceEncoding(VP9_MIME)) add(VideoEncoder(VP9_MIME, "webm"))
+        if (supportsSurfaceEncoding(VP8_MIME)) add(VideoEncoder(VP8_MIME, "webm"))
+        if (supportsSurfaceEncoding(AVC_MIME)) add(VideoEncoder(AVC_MIME, "mp4"))
+    }
+
+    private fun supportsSurfaceEncoding(mime: String): Boolean = try {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+            info.isEncoder &&
+                info.supportedTypes.any { it.equals(mime, true) } &&
+                info.getCapabilitiesForType(mime).colorFormats
+                    .any { it == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface }
+        }
+    } catch (_: Exception) {
+        false
+    }
 
     fun startAudio(): Boolean {
         // VP9/WebM alpha: skip audio, video-only more reliable
@@ -268,7 +341,12 @@ private class AvRecorder(
     }
 
     fun startMuxer(path: String) {
-        muxer = MediaMuxer(path, MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM)
+        val format = if (outputExtension == "mp4") {
+            MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+        } else {
+            MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
+        }
+        muxer = MediaMuxer(path, format)
         isMuxerStarted = false
     }
 
@@ -279,7 +357,11 @@ private class AvRecorder(
         if (!frameBusy.compareAndSet(false, true)) return
         try {
             encodeExec.execute {
-                try { encodeFrame(bitmap, presentationTimeUs) } catch (_: Exception) {}
+                try { encodeFrame(bitmap, presentationTimeUs) }
+                catch (e: Exception) {
+                    if (lastFrameError == null) lastFrameError = e.message ?: e.javaClass.simpleName
+                    Timber.w(e, "wave: frame encode failed")
+                }
                 finally { frameBusy.set(false) }
             }
         } catch (_: Exception) {
@@ -289,7 +371,7 @@ private class AvRecorder(
 
     private fun encodeFrame(bitmap: ImageBitmap, presentationTimeUs: Long) {
         val s = inputSurface ?: return
-        val c = s.lockHardwareCanvas()
+        val c = s.lockHardwareCanvas() ?: return
         c.drawColor(0xFF00B140.toInt())
         val paint = android.graphics.Paint().apply { isFilterBitmap = true }
         val srcW = bitmap.width
@@ -411,6 +493,7 @@ fun WaveRecordSheet(
     val density = LocalDensity.current
 
     var isRecording by remember { mutableStateOf(false) }
+    var recordError by remember { mutableStateOf<String?>(null) }
     var recordingJob = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var recorderRef = remember { mutableStateOf<AvRecorder?>(null) }
     var mediaProjection by remember { mutableStateOf<MediaProjection?>(null) }
@@ -428,7 +511,13 @@ fun WaveRecordSheet(
                 mediaProjection = mgr.getMediaProjection(result.resultCode, result.data!!)
             } catch (e: Exception) {
                 Timber.e(e, "MediaProjection init failed")
+                recordError = "Screen capture gagal di device ini: ${e.message ?: e.javaClass.simpleName}"
+                coroutineScope.launch {
+                    RemoteErrorLogger.logThrowable(context, e, "waverecord/projection")
+                }
             }
+        } else {
+            recordError = "Izin screen capture ditolak"
         }
     }
     val recordAudioPermLauncher = rememberLauncherForActivityResult(
@@ -441,6 +530,7 @@ fun WaveRecordSheet(
                 projLauncher.launch(mgr.createScreenCaptureIntent())
             } catch (e: Exception) {
                 Timber.e(e, "Screen capture intent launch failed")
+                recordError = "Gagal mulai screen capture: ${e.message ?: e.javaClass.simpleName}"
             }
         } else {
             Timber.w("RECORD_AUDIO denied, recording without system audio")
@@ -448,17 +538,33 @@ fun WaveRecordSheet(
     }
 
     fun startRecording() {
+        recordError = null
         recordingJob.value = coroutineScope.launch {
             try {
 
-            val tempPath = context.cacheDir.resolve("wave_temp.webm").absolutePath
             val cardW = with(density) { 360.dp.toPx().toInt().coerceAtMost(720).let { it - (it % 16) } }
             val cardH = with(density) { 250.dp.toPx().toInt().coerceAtMost(500).let { it - (it % 16) } }
             val bps = (4_000_000L * cardW * cardH / (360 * 480)).toInt().coerceIn(3_000_000, 10_000_000)
             val rec = AvRecorder(cardW, cardH, bitRate = bps, frameRate = 60, mediaProjection = mediaProjection, useSystemAudio = true)
 
-            if (!rec.startVideo()) { isRecording = false; recordingJob.value = null; return@launch }
+            if (!rec.startVideo()) {
+                recordError = "Perekam video tidak didukung di device ini" +
+                    (rec.lastError?.let { " ($it)" } ?: "")
+                coroutineScope.launch {
+                    RemoteErrorLogger.logThrowable(
+                        context,
+                        Exception(recordError ?: "startVideo failed"),
+                        "waverecord/startVideo"
+                    )
+                }
+                isRecording = false
+                recordingJob.value = null
+                return@launch
+            }
             rec.startAudio()
+
+            // Container follows the encoder that actually started (webm or mp4).
+            val tempPath = context.cacheDir.resolve("wave_temp.${rec.outputExtension}").absolutePath
 
             val startNs = System.nanoTime()
             rec.setStartTime(startNs)
@@ -501,18 +607,25 @@ fun WaveRecordSheet(
             recorderRef.value = null
 
             // Save to gallery
+            var saveFailure: String? = null
             withContext(Dispatchers.IO) {
                 try {
                     val f = File(tempPath)
                     Timber.d("save: file exists=${f.exists()} size=${f.length()} muxerStarted=$muxerWasStarted")
                     if (!f.exists() || f.length() == 0L) {
                         Timber.e("save: empty file, skipping")
+                        if (!muxerWasStarted) {
+                            saveFailure = rec.lastFrameError?.let { "Frame gagal di-encode ($it)" }
+                                ?: "Frame tidak tertangkap — coba lagi"
+                        }
                         return@withContext
                     }
-                    val filename = "wave_${System.currentTimeMillis()}.webm"
+                    val ext = rec.outputExtension
+                    val mime = if (ext == "mp4") "video/mp4" else "video/webm"
+                    val filename = "wave_${System.currentTimeMillis()}.$ext"
                     val cv = ContentValues().apply {
                         put(MediaStore.Video.Media.DISPLAY_NAME, filename)
-                        put(MediaStore.Video.Media.MIME_TYPE, "video/webm")
+                        put(MediaStore.Video.Media.MIME_TYPE, mime)
                         put(MediaStore.Video.Media.RELATIVE_PATH, "Pictures/IanPlayer")
                     }
                     val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
@@ -527,9 +640,23 @@ fun WaveRecordSheet(
                     Timber.d("save: done")
                 } catch (e: Exception) { Timber.e(e, "save failed") }
             }
+            saveFailure?.let { recordError = it }
+            if (saveFailure != null) {
+                coroutineScope.launch {
+                    RemoteErrorLogger.logThrowable(
+                        context,
+                        Exception(saveFailure!!),
+                        "waverecord/noFrame"
+                    )
+                }
+            }
             recordingJob.value = null
             } catch (e: Exception) {
                 Timber.e(e, "record failed")
+                recordError = e.message ?: e.javaClass.simpleName
+                coroutineScope.launch {
+                    RemoteErrorLogger.logThrowable(context, e, "waverecord/record")
+                }
                 isRecording = false
                 recorderRef.value = null
                 recordingJob.value = null
@@ -574,6 +701,14 @@ fun WaveRecordSheet(
                 }
             }
             Spacer(Modifier.height(24.dp))
+            recordError?.let { message ->
+                Text(
+                    text = message,
+                    color = Color(0xFFFF6B6B),
+                    fontSize = 12.sp,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+                )
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (!isRecording) {
                     Button(

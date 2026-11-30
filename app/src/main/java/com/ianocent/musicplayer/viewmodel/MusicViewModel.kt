@@ -14,6 +14,8 @@ import com.ianocent.musicplayer.data.AppDatabase
 import com.ianocent.musicplayer.data.AlbumArtCacheStore
 import com.ianocent.musicplayer.data.ArtLoader
 import com.ianocent.musicplayer.data.AudioFormat
+import com.ianocent.musicplayer.data.AudioQualityTier
+import com.ianocent.musicplayer.data.NetworkQualityProbe
 import com.ianocent.musicplayer.data.LyricLine
 import com.ianocent.musicplayer.data.LyricRepository
 import com.ianocent.musicplayer.data.LyricResult
@@ -87,6 +89,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val ytMusicRepository = YTMusicRepository(application.applicationContext)
     private val tidalRepository = TidalRepository()
+    private val networkQualityProbe = NetworkQualityProbe(application.applicationContext)
     private val songDownloader = SongDownloader(appContext)
     private val streamResolvers = StreamResolvers(listOf(
         YouTubeStreamResolver(ytMusicRepository),
@@ -100,13 +103,14 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         scope = viewModelScope,
         ytMusicRepository = ytMusicRepository,
         tidalRepository = tidalRepository,
+        networkQualityProbe = networkQualityProbe,
         onSongsSeen = { songs ->
             songStore.addToStreamSongsCache(songs)
             songs.forEach { albumArtCache.cacheSong(it) }
         },
-        onSearchSettled = { query ->
+        onSearchSettled = { query, tier ->
             recordStreamSearch(query)
-            preResolveSearchResults()
+            preResolveSearchResults(tier)
         }
     )
 
@@ -402,7 +406,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun preResolveSearchResults() {
+    private fun preResolveSearchResults(tier: AudioQualityTier) {
         val searchResults = streamSearch.visibleResults.value
         if (searchResults.isEmpty()) return
         preResolveJob?.cancel()
@@ -413,6 +417,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 limit = 40,
                 staggerMs = 300,
                 attempted = preResolvedIds,
+                tier = tier,
                 onResolved = { resolved ->
                     streamSearch.replaceVisibleSong(resolved)
                 },
